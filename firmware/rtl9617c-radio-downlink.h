@@ -28,7 +28,7 @@ static u64 ni_tsf(volatile u32 *mailbox)
 	return (u64)high << 32 | low;
 }
 
-static void __attribute__((noinline)) ni_peer_event(volatile u32 *mailbox, u8 *memory, u32 macid)
+static void __attribute__((noinline, minsize)) ni_peer_event(volatile u32 *mailbox, u8 *memory, u32 macid)
 {
 	u32 mask = 0;
 	if (*(u32 *)(memory + 0xe800 + macid * 16))
@@ -271,7 +271,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_ps_grant(
 	return before == *version;
 }
 
-static void __attribute__((section(".rxq"), noinline)) ni_ps_scan(volatile u32 *mailbox, u8 *memory)
+static void __attribute__((section(".rxq"), noinline, minsize)) ni_ps_scan(volatile u32 *mailbox, u8 *memory)
 {
 	/* A late grant also needs service when the entire NI queue is empty. */
 	u32 macid = mailbox[RTL_AX_NI_PS_SCAN] + 1, generation, flags, command;

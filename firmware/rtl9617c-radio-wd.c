@@ -43,7 +43,7 @@ static inline u8 *pe_cached(u8 *memory)
 
 /* The board's stock DSP toggles CCTL.DWBInval, then drains through KSEG1.
  * Flush before ARM receives a pause/detach ACK, and invalidate before resume. */
-static void __attribute__((section(".rxq"), noinline)) pe_cache_flush(void)
+static void __attribute__((section(".rxq"), noinline, minsize)) pe_cache_flush(void)
 {
 	u32 value, clear;
 
@@ -115,7 +115,7 @@ static void amsdu_prefix(u8 *ethernet, u32 bytes)
 	out[4] = 3;
 }
 
-static void header_copy(u8 *out, const u8 *in, u32 length)
+static void __attribute__((noinline)) header_copy(u8 *out, const u8 *in, u32 length)
 {
 	u32 i = 0;
 	for (; i + 4 <= length; i += 4)
@@ -162,7 +162,7 @@ static void __attribute__((section(".entry"), noinline)) rpq_event(volatile u32 
 }
 
 /* PE1 is the only RPQ consumer for a radio; publish the record before count. */
-static void __attribute__((section(".rxq"), noinline)) pe_rpq_fault(u8 *memory, u32 reason, u32 info, u32 wd,
+static void __attribute__((section(".rxq"), noinline, minsize)) pe_rpq_fault(u8 *memory, u32 reason, u32 info, u32 wd,
 			 u32 report, u32 owner, u32 details, u32 consumer)
 {
 	volatile u32 *trace = (void *)(memory + RTL_AX_RPQ_FAULT_TRACE);
@@ -420,6 +420,105 @@ static u32 ni_build_payload(volatile u32 *mailbox, u8 *memory,
 	return sequence;
 }
 
+static u32 __attribute__((section(".rxq"), noinline, minsize)) arm_build_payload(
+	volatile u32 *mailbox, u8 *memory, const u32 *request, u8 *page,
+	u32 id, u32 packet, u32 rate, u32 flags, u32 *used_p, u32 *count_p)
+{
+	u32 header_words[16];
+	u8 *header = (void *)header_words;
+	u32 segments = packet >> 24, used = *used_p, count = *count_p;
+	u32 sequence = flags & 0xfff;
+
+	if (flags & BIT(22)) {
+		/* Original normal and shortcut TX share sta->txseq_tid[]. */
+		u32 macid = flags >> 24, tid = flags & 7;
+		u32 head_bytes = (rate >> 24) ? (rate >> 24) : ((packet >> 16) & 63);
+		u32 *sequences = (void *)(memory +
+#ifdef PE_UPLINK
+			0x10000
+#else
+			0x3000
+#endif
+		);
+		u32 *hdr_words = uncached(mailbox[14] + id * 128);
+		sequence = sequences[macid * 8 + tid];
+		sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
+		hdr_words[5] = (hdr_words[5] & 0x000fffffU) | (sequence << 20);
+		address(page + used, mailbox[14] + id * 128, head_bytes, 0);
+		used += 6; count++;
+	}
+	if (flags & BIT(18)) {
+		u32 macid = flags >> 24, tid = flags & 7;
+		u32 header_bytes = (packet >> 16) & 63;
+		const struct packed_word *input = uncached(mailbox[14] + id * 128);
+		/* Gather addresses once; byte assembly belongs in private DMEM. */
+		u32 ethernet_words[4] = {input[0].value, input[1].value,
+			input[2].value, ((const u8 *)input)[12] | (u32)((const u8 *)input)[13] << 8};
+		const u32 *local_ap = (const void *)(memory + RTL_AX_TX_PEER_BSSID + macid * 8);
+		u32 ap_words[2] = {local_ap[0], local_ap[1]};
+		if (!(ap_words[0] | (ap_words[1] & 65535))) {
+			ap_words[0] = mailbox[16]; ap_words[1] = mailbox[17];
+		}
+		u8 *ethernet = (void *)ethernet_words, *ap_address = (void *)ap_words;
+		const u8 *bssid = memory + 0xe400 + macid * 8;
+		u32 client = !!(flags & BIT(23));
+		u32 *sequences = (void *)(memory +
+#ifdef PE_UPLINK
+			0x10000
+#else
+			0x3000
+#endif
+		);
+		u32 protected = !!(flags & (BIT(15) | BIT(16)));
+
+		sequence = sequences[macid * 8 + tid];
+		sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
+		header[0] = header_bytes == 26 ? 0x88 : 0x08;
+		header[1] = (client ? 0x01 : 0x02) | protected << 6 | (flags & BIT(19) ? 0x20 : 0);
+		header[2] = header[3] = 0;
+#pragma clang loop unroll(disable)
+		for (u32 i = 0; i < 6; i++) {
+			header[4 + i] = client ? bssid[i] : ethernet[i];
+			header[10 + i] = ap_address[i];
+			header[16 + i] = client ? (flags & BIT(21) ? bssid[i] : ethernet[i]) :
+				(flags & BIT(21) ? ap_address[i] : ethernet[6 + i]);
+		}
+		header[22] = sequence << 4;
+		header[23] = sequence >> 4;
+		if (header_bytes == 26) { header[24] = tid | (flags & BIT(20) ? 0x10 : 0) | (flags & BIT(21) ? 0x80 : 0); header[25] = 0; }
+		u8 *llc = header + header_bytes;
+		llc[0] = llc[1] = 0xaa; llc[2] = 3;
+		llc[3] = llc[4] = llc[5] = 0;
+		llc[6] = ethernet[12]; llc[7] = ethernet[13];
+		header_copy(uncached(mailbox[14] + id * 128), header, header_bytes + 8);
+		address(page + used, mailbox[14] + id * 128, header_bytes + (flags & BIT(21) ? 0 : 8), 0);
+		used += 6; count++;
+		mailbox[18] = id; mailbox[19] = flags; mailbox[20] = packet;
+		mailbox[21] = request[8];
+	}
+	for (u32 segment = 0; segment < segments; segment++) {
+		u32 index = rtl_ax_tx_req_dma_word(segment);
+		u32 seg_addr = request[index];
+		u32 bytes = request[index + 1];
+		if (!segment && flags & BIT(18)) { seg_addr += 14; bytes -= 14; }
+		if (!segment && (flags & BIT(22)) && !(rate >> 24)) {
+			u32 header_bytes = (packet >> 16) & 63;
+			seg_addr += header_bytes; bytes -= header_bytes;
+		}
+		while (bytes) {
+			u32 length = bytes > 2047 ? 2047 : bytes;
+			u32 last = segment + 1 == segments && bytes == length;
+			page[used] = length;
+			page[used + 1] = length >> 8 | last << 7;
+			unaligned_word(page + used + 2, seg_addr);
+			used += 6; count++; seg_addr += length; bytes -= length;
+		}
+	}
+	*used_p = used;
+	*count_p = count;
+	return sequence;
+}
+
 static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	volatile u32 *mailbox, u8 *memory, const u32 *request, u32 *next_producer)
 {
@@ -432,7 +531,7 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	if (mailbox[24]) { slot = mailbox[32 + ring]; next = (slot + 1) & RTL_AX_TX_MASK; }
 	u32 wd_slot = mailbox[RTL_AX_TX_WD_NEXT + ring];
 	u32 wd_page = ring * RTL_AX_TX_WD_PER_RING + wd_slot;
-	u32 segments = packet >> 24, count = 0, used;
+	u32 count = 0, used;
 	u32 aggregate = aggregation & 255;
 	u32 short_wd = !ni_packet && (flags & RTL_AX_TX_REQ_SHORT_WD);
 	flags &= ~RTL_AX_TX_REQ_SHORT_WD;
@@ -440,10 +539,10 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	if (ni_packet) *(u32 *)(memory + RTL_AX_NI_RATES + (id - RTL_AX_NI_ID_BASE) * 4) = rate;
 	/* Construct privately, then publish the final DMA image. Neither the
 	 * descriptor nor an in-place NI header needs a DDR scratch round trip. */
-	u32 page_words[32], header_words[16];
-	u8 *page = (void *)page_words, *header = (void *)header_words;
+	u32 page_words[32];
+	u8 *page = (void *)page_words;
 	u8 *txbd = uncached(mailbox[11] + (ring * RTL_AX_TX_ENTRIES + slot) * 8);
-	u32 sequence = flags & 0xfff;
+	u32 sequence;
 
 	/* All active fields are assigned below. Clear only reserved WD words
 	 * and WP padding, preserving the original descriptor format. */
@@ -453,90 +552,8 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 		sequence = ni_build_payload(mailbox, memory, request, page);
 		count = ni_frames; used = 64 + count * 6;
 	} else {
-		if (flags & BIT(22)) {
-			/* Original normal and shortcut TX share sta->txseq_tid[]. */
-			u32 macid = flags >> 24, tid = flags & 7;
-			u32 head_bytes = (rate >> 24) ? (rate >> 24) : ((packet >> 16) & 63);
-			u32 *sequences = (void *)(memory +
-#ifdef PE_UPLINK
-				0x10000
-#else
-				0x3000
-#endif
-			);
-			u32 *hdr_words = uncached(mailbox[14] + id * 128);
-			sequence = sequences[macid * 8 + tid];
-			sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
-			hdr_words[5] = (hdr_words[5] & 0x000fffffU) | (sequence << 20);
-			address(page + used, mailbox[14] + id * 128, head_bytes, 0);
-			used += 6; count++;
-		}
-		if (flags & BIT(18)) {
-			u32 macid = flags >> 24, tid = flags & 7;
-			u32 header_bytes = (packet >> 16) & 63;
-			const struct packed_word *input = uncached(mailbox[14] + id * 128);
-			/* Gather addresses once; byte assembly belongs in private DMEM. */
-			u32 ethernet_words[4] = {input[0].value, input[1].value,
-				input[2].value, ((const u8 *)input)[12] | (u32)((const u8 *)input)[13] << 8};
-			const u32 *local_ap = (const void *)(memory + RTL_AX_TX_PEER_BSSID + macid * 8);
-			u32 ap_words[2] = {local_ap[0], local_ap[1]};
-			if (!(ap_words[0] | (ap_words[1] & 65535))) {
-				ap_words[0] = mailbox[16]; ap_words[1] = mailbox[17];
-			}
-			u8 *ethernet = (void *)ethernet_words, *ap_address = (void *)ap_words;
-			const u8 *bssid = memory + 0xe400 + macid * 8;
-			u32 client = !!(flags & BIT(23));
-			u32 *sequences = (void *)(memory +
-#ifdef PE_UPLINK
-				0x10000
-#else
-				0x3000
-#endif
-			);
-			u32 protected = !!(flags & (BIT(15) | BIT(16)));
-
-			sequence = sequences[macid * 8 + tid];
-			sequences[macid * 8 + tid] = (sequence + 1) & 0xfff;
-			header[0] = header_bytes == 26 ? 0x88 : 0x08;
-			header[1] = (client ? 0x01 : 0x02) | protected << 6 | (flags & BIT(19) ? 0x20 : 0);
-			header[2] = header[3] = 0;
-#pragma clang loop unroll(disable)
-			for (u32 i = 0; i < 6; i++) {
-				header[4 + i] = client ? bssid[i] : ethernet[i];
-				header[10 + i] = ap_address[i];
-				header[16 + i] = client ? (flags & BIT(21) ? bssid[i] : ethernet[i]) :
-					(flags & BIT(21) ? ap_address[i] : ethernet[6 + i]);
-			}
-			header[22] = sequence << 4;
-			header[23] = sequence >> 4;
-			if (header_bytes == 26) { header[24] = tid | (flags & BIT(20) ? 0x10 : 0) | (flags & BIT(21) ? 0x80 : 0); header[25] = 0; }
-			u8 *llc = header + header_bytes;
-			llc[0] = llc[1] = 0xaa; llc[2] = 3;
-			llc[3] = llc[4] = llc[5] = 0;
-			llc[6] = ethernet[12]; llc[7] = ethernet[13];
-			address(page + used, mailbox[14] + id * 128, header_bytes + (flags & BIT(21) ? 0 : 8), 0);
-			used += 6; count++;
-			mailbox[18] = id; mailbox[19] = flags; mailbox[20] = packet;
-			mailbox[21] = request[8];
-		}
-		for (u32 segment = 0; segment < segments; segment++) {
-			u32 index = rtl_ax_tx_req_dma_word(segment);
-			u32 address = request[index];
-			u32 bytes = request[index + 1];
-			if (!segment && flags & BIT(18)) { address += 14; bytes -= 14; }
-			if (!segment && (flags & BIT(22)) && !(rate >> 24)) {
-				u32 header_bytes = (packet >> 16) & 63;
-				address += header_bytes; bytes -= header_bytes;
-			}
-			while (bytes) {
-				u32 length = bytes > 2047 ? 2047 : bytes;
-				u32 last = segment + 1 == segments && bytes == length;
-				page[used] = length;
-				page[used + 1] = length >> 8 | last << 7;
-				unaligned_word(page + used + 2, address);
-				used += 6; count++; address += length; bytes -= length;
-			}
-		}
+		sequence = arm_build_payload(mailbox, memory, request, page,
+					     id, packet, rate, flags, &used, &count);
 	}
 	/* A header-only ARM frame also needs a terminating address entry. */
 	page[used - 5] |= 0x80;
@@ -593,9 +610,6 @@ static u32 __attribute__((section(".rxq"), noinline)) pe_build_tx(
 	u32 sequence_offset = short_wd ? 32 : 56;
 	word(page + sequence_offset, 0x8000 | pe_wp_take(memory, ring, id) | ((flags & BIT(12)) ? BIT(14) : 0));
 	word(page + sequence_offset + 4, 0);
-	if (!ni_packet && (flags & BIT(18)))
-		header_copy(uncached(mailbox[14] + id * 128), header,
-			((packet >> 16) & 63) + 8);
 	/* RPQ releases payload/WP ownership, not PCIe's retained WD page. */
 	u32 *published = uncached(mailbox[12] + wd_page * 128);
 	for (u32 i = 0; i < (used + 3) / 4; i++) published[i] = page_words[i];
@@ -766,7 +780,7 @@ static inline u32 wfo_delta_ns(u32 now, u32 prev)
 	return (now >= prev) ? (now - prev) : (now + PE_NS_PER_SEC - prev);
 }
 
-static u32 __attribute__((noinline)) wfo_calc_permille(u32 busy, u32 total)
+static u32 __attribute__((noinline, minsize)) wfo_calc_permille(u32 busy, u32 total)
 {
 	u32 p;
 
@@ -851,7 +865,7 @@ static u32 __attribute__((section(".rxq"), noinline)) pe1_check_hint(
 	return 0;
 }
 
-static void __attribute__((section(".rxq"), noinline)) wfo_telemetry_sample(
+static void __attribute__((section(".rxq"), noinline, minsize)) wfo_telemetry_sample(
 	volatile u32 *control, u32 now_ns, u32 *win_start, u32 *prev_ns,
 	u32 *win_busy, u32 *fallback_loops)
 {

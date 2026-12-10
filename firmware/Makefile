@@ -1,9 +1,16 @@
 # SPDX-License-Identifier: GPL-2.0-only
 # Source-built bare-metal MIPS32 (Taroko) WFO firmware for RTL9617C PE0/PE1.
 
-CLANG        ?= $(shell for c in clang-18 clang-19 clang-17 clang; do command -v $$c 2>/dev/null && break; done)
-LLD          ?= $(shell for c in ld.lld-18 ld.lld-19 ld.lld-17 ld.lld; do command -v $$c 2>/dev/null && break; done)
-LLVM_OBJCOPY ?= $(shell for c in llvm-objcopy-18 llvm-objcopy-19 llvm-objcopy-17 llvm-objcopy; do command -v $$c 2>/dev/null && break; done)
+LLVM_VER := $(shell for v in 18 19 20 21 17; do \
+	if command -v clang-$$v >/dev/null 2>&1 && \
+	   command -v ld.lld-$$v >/dev/null 2>&1 && \
+	   command -v llvm-objcopy-$$v >/dev/null 2>&1; then \
+		echo -$$v; break; \
+	fi; done)
+
+CLANG        ?= $(shell command -v clang$(LLVM_VER) 2>/dev/null || command -v clang 2>/dev/null)
+LLD          ?= $(shell command -v ld.lld$(LLVM_VER) 2>/dev/null || command -v ld.lld 2>/dev/null)
+LLVM_OBJCOPY ?= $(shell command -v llvm-objcopy$(LLVM_VER) 2>/dev/null || command -v llvm-objcopy 2>/dev/null)
 PYTHON3      ?= $(shell command -v python3)
 
 ifeq ($(CLANG),)
@@ -23,7 +30,8 @@ KERN_INC_OPT := $(if $(wildcard $(LINUX_DIR)/include/linux/rtl9617c-qm-layout.h)
 CFLAGS := --target=mipsel-none-elf -march=mips32 -msoft-float \
           -mno-abicalls -fno-pic -G0 -mno-check-zero-division \
           -ffreestanding -fno-builtin -fno-stack-protector \
-          -fomit-frame-pointer -O2 -DPE_UPLINK \
+          -fomit-frame-pointer -ffunction-sections -fno-unroll-loops \
+          -O2 -DPE_UPLINK \
           -I$(PE_INC) $(KERN_INC_OPT) -idirafter $(SHARED_INC) \
           -Wall -Wextra -Werror
 

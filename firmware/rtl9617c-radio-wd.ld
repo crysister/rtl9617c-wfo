@@ -11,14 +11,26 @@ SECTIONS
     . = 0xbfc00380;
     .exception : { *(.exception) }
     . = 0xbfc00400;
-    .text : { *(.text.main) *(.text*) }
+    /* Keep only a bounded set of functions before the 0xbfc02000 mailbox so
+     * compiler-outlined helpers across Clang versions never overlap it. */
+    .text : {
+        *(.text.main)
+        *(.text.pe_rpq)
+        *(.text.pe_rxq)
+        *(.text.rx_work_recycle)
+        *(.text.rx_buffer_recycle)
+        *(.text.rx_completion_poll)
+        *(.text.rx_status_poll)
+        *(.text.rx_notify_done)
+        *(.text.header_copy)
+    }
     ASSERT(pe_main == 0xbfc00400, "PE entry trampoline must target pe_main")
     .rodata : { *(.rodata*) }
     .data : { *(.data*) }
     .bss : { *(.bss*) *(COMMON) }
     ASSERT(. <= 0xbfc02000, "PE code overlaps mailbox")
     . = 0xbfc02400;
-    .rxq : { *(.rxq) }
+    .rxq : { *(.rxq) *(.text*) }
     /* The -G0, -mno-abicalls, -fno-pic image has no GOT users. */
     /DISCARD/ : { *(.MIPS.abiflags) *(.reginfo) *(.pdr) *(.comment) *(.note*) *(.got) }
 }

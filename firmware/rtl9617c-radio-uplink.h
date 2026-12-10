@@ -189,7 +189,7 @@ static u32 __attribute__((section(".rxq"), noinline)) rx_cpu_epp_peak(volatile u
 	return peak;
 }
 
-static u32 __attribute__((section(".rxq"), noinline)) rx_epp_retry(
+static u32 __attribute__((section(".rxq"), noinline, minsize)) rx_epp_retry(
 	volatile u32 *mailbox, volatile u32 *ni, u32 write, u32 frames)
 {
 	volatile u32 *vp = (void *)mailbox[88];
@@ -463,7 +463,7 @@ static inline u32 __attribute__((always_inline)) rx_reorder(
 		 (mailbox[2] == 0xb2000000 ? 16000 : 4000));
 }
 
-static void __attribute__((noinline)) rx_status_poll(volatile u32 *mailbox)
+static void __attribute__((noinline, minsize)) rx_status_poll(volatile u32 *mailbox)
 {
 	volatile u32 *bar = (void *)mailbox[2];
 	mailbox[RTL_AX_RX_HW_PRODUCER] = (bar[0x1218 / 4] >> 16) & 1023;
@@ -486,7 +486,7 @@ static void __attribute__((noinline)) rx_completion_poll(volatile u32 *mailbox, 
 	rx_work_recycle(mailbox, memory, addresses);
 }
 
-void __attribute__((section(".rxq"), noinline)) pe_rxq(volatile u32 *mailbox, u32 budget, const u32 *addresses)
+void __attribute__((noinline)) pe_rxq(volatile u32 *mailbox, u32 budget, const u32 *addresses)
 {
 	if (!mailbox[80]) return;
 	u8 *memory = (u8 *)mailbox - MAILBOX_OFFSET;
