@@ -638,6 +638,7 @@ advance:
 static void __attribute__((section(".rxq"), noinline)) rx_ni_publish(volatile u32 *mailbox)
 {
 	volatile u32 *vp = (void *)mailbox[88];
+	if (!vp) return;
 	sync();
 	vp[0x18 / 4] = mailbox[90] & RTL_AX_NI_TX_MASK;
 	vp[0x68 / 4] = 1;

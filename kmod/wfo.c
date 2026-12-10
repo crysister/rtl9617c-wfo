@@ -359,7 +359,11 @@ struct wfo_pe {
 	struct device *ni_dev;
 	struct wfo_pe_ni_info ni_info;
 	bool ni_active;
+	bool ni_reset_registered;
 	bool uplink_armed;
+	bool dma_resetting;
+	bool uplink_suspended;
+	bool uplink_rearm_pending;
 
 	u32 pe_rdu_seen[2];
 	u64 pe_captured;
@@ -970,23 +974,40 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
 	struct wfo_pe_vif_slot *primary;
 	unsigned int macid, tid;
-	u32 def_wid = 0;
+	u32 def_wid = 0, cursor;
 
 	if (!pe->ni_active || !pe->rx.memory || !pe->uplink_states)
 		return;
 
 	mutex_lock(&pe->uplink_lock);
+	if (pe->dma_resetting) {
+		pe->uplink_rearm_pending = true;
+		mutex_unlock(&pe->uplink_lock);
+		return;
+	}
+	if (pe->uplink_armed) {
+		pe_rx_mb_write(pe, 372, 0);
+		dma_wmb();
+		usleep_range(500, 1000);
+		pe_rx_mb_write(pe, 352, 0);
+		dma_wmb();
+		usleep_range(100, 200);
+	}
 	pe->ni_info.vp_read = rtl9617c_ni_wifi_vp_read(pe->ni_dev, pe->slot) &
 			      RTL_AX_NI_TX_MASK;
+	cursor = pe->uplink_armed ?
+		 (((pe_rx_mb_read(pe, 360) + 2U + RTL_AX_NI_TX_MASK) &
+		   ~RTL_AX_NI_TX_MASK) | pe->ni_info.vp_read) :
+		 pe->ni_info.vp_read;
 	primary = wfo_vif_select_primary(pe);
 	if (primary)
 		def_wid = primary->wifi_id;
 	pe->uplink_default_wifi_id = def_wid;
 
 	pe_rx_mb_write(pe, 356, lower_32_bits(pe->ni_info.uplink_dma));
-	pe_rx_mb_write(pe, 360, pe->ni_info.vp_read);
-	pe_rx_mb_write(pe, 364, pe->ni_info.vp_read);
-	pe_rx_mb_write(pe, 472, pe->ni_info.vp_read);
+	pe_rx_mb_write(pe, 360, cursor);
+	pe_rx_mb_write(pe, 364, cursor);
+	pe_rx_mb_write(pe, 472, cursor);
 	pe_rx_mb_write(pe, 368, def_wid ?: 1);
 	pe_rx_mb_write(pe, 372, 1);
 	pe_rx_mb_write(pe, 424, lower_32_bits(pe->uplink_states_dma));
@@ -1008,6 +1029,103 @@ static void wfo_uplink_arm(struct wfo_pe *pe)
 	mutex_unlock(&pe->uplink_lock);
 #endif
 }
+
+#if IS_ENABLED(CONFIG_RTL9617C_WIFI) && defined(RTL9617C_WIFI_HAS_DMA_RESET)
+static void wfo_dma_pre_reset(void *ctx)
+{
+	struct wfo_pe *pe = ctx;
+	bool was_armed = false;
+
+	mutex_lock(&pe->uplink_lock);
+	pe->dma_resetting = true;
+	pe->uplink_suspended = false;
+	pe->uplink_rearm_pending = false;
+	if (pe->ni_active && pe->uplink_armed && pe->rx.memory) {
+		pe_rx_mb_write(pe, 372, 0);
+		dma_wmb();
+		pe->uplink_armed = false;
+		pe->uplink_suspended = true;
+		was_armed = true;
+	}
+	mutex_unlock(&pe->uplink_lock);
+
+	if (was_armed) {
+		/*
+		 * Wait for any in-flight pe_rx_work_batch() to complete
+		 * rx_ni_publish() before clearing mailbox[88] (VP_BASE).
+		 */
+		usleep_range(1000, 2000);
+		mutex_lock(&pe->uplink_lock);
+		if (pe->rx.memory) {
+			pe_rx_mb_write(pe, 352, 0);
+			dma_wmb();
+		}
+		mutex_unlock(&pe->uplink_lock);
+		usleep_range(200, 400);
+	}
+}
+
+static void wfo_dma_post_reset(void *ctx)
+{
+	struct wfo_pe *pe = ctx;
+	bool do_rearm = false;
+
+	mutex_lock(&pe->uplink_lock);
+	pe->dma_resetting = false;
+	if (pe->uplink_suspended && pe->ni_active && pe->rx.memory) {
+		u32 vp_read = rtl9617c_ni_wifi_vp_read(pe->ni_dev, pe->slot) &
+			      RTL_AX_NI_TX_MASK;
+		u32 write = pe_rx_mb_read(pe, 360);
+		/*
+		 * Align PE0's monotonic NI cursor to the post-reset hardware
+		 * DMA_VP_READ (0) while advancing >= write + 2 so PE0's
+		 * rx_work_recycle / rx_buffer_recycle immediately release any
+		 * pre-reset RX_NI_PENDING buffers without leaking or stalling.
+		 */
+		u32 aligned = ((write + 2U + RTL_AX_NI_TX_MASK) &
+			       ~RTL_AX_NI_TX_MASK) | vp_read;
+
+		pe->ni_info.vp_read = vp_read;
+		pe_rx_mb_write(pe, 356, lower_32_bits(pe->ni_info.uplink_dma));
+		pe_rx_mb_write(pe, 360, aligned);
+		pe_rx_mb_write(pe, 364, aligned);
+		pe_rx_mb_write(pe, 472, aligned);
+		pe_rx_mb_write(pe, 372, 1);
+		dma_wmb();
+		pe_rx_mb_write(pe, 352,
+			       WFO_PE_VP_BASE + pe->ni_info.vp * WFO_PE_VP_STRIDE);
+		pe->uplink_armed = true;
+		pe->uplink_suspended = false;
+		pe->uplink_rearm_pending = false;
+		dma_wmb();
+	} else {
+		do_rearm = pe->uplink_rearm_pending;
+		pe->uplink_suspended = false;
+		pe->uplink_rearm_pending = false;
+	}
+	mutex_unlock(&pe->uplink_lock);
+
+	if (do_rearm)
+		wfo_uplink_arm(pe);
+}
+
+static const struct rtl9617c_ni_dma_reset_ops wfo_ni_dma_reset_ops = {
+	.pre_reset = wfo_dma_pre_reset,
+	.post_reset = wfo_dma_post_reset,
+};
+
+static void wfo_ni_unregister_reset(struct wfo_pe *pe)
+{
+	if (pe->ni_reset_registered && pe->ni_dev) {
+		rtl9617c_ni_wifi_unregister_reset(pe->ni_dev, pe->slot);
+		pe->ni_reset_registered = false;
+	}
+}
+#else
+static inline void wfo_ni_unregister_reset(struct wfo_pe *pe)
+{
+}
+#endif
 
 static struct wfo_pe_vif_slot *wfo_vif_find(struct wfo_pe *pe,
 					    struct net_device *netdev,
@@ -1151,6 +1269,11 @@ static int wfo_ni_prepare(struct wfo_pe *pe)
 	memcpy(pe->ni_info.epp_cursors, info.epp_cursors,
 	       sizeof(pe->ni_info.epp_cursors));
 	pe->ni_active = true;
+#if defined(RTL9617C_WIFI_HAS_DMA_RESET)
+	if (!rtl9617c_ni_wifi_register_reset(pe->ni_dev, pe->slot,
+					     &wfo_ni_dma_reset_ops, pe))
+		pe->ni_reset_registered = true;
+#endif
 
 	memset(pe->tx.memory + 0x11000, 0, 0xc00);
 	memset(pe->tx.memory + 0x13000, 0, 0x4000);
@@ -1192,6 +1315,7 @@ static int wfo_ni_prepare(struct wfo_pe *pe)
 static void wfo_ni_release(struct wfo_pe *pe)
 {
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
+	wfo_ni_unregister_reset(pe);
 	if (!pe->ni_active)
 		return;
 	if (pe->tx.memory) {
@@ -1200,6 +1324,8 @@ static void wfo_ni_release(struct wfo_pe *pe)
 	}
 	if (pe->rx.memory) {
 		pe_rx_mb_write(pe, 372, 0);
+		dma_wmb();
+		usleep_range(500, 1000);
 		pe_rx_mb_write(pe, 352, 0);
 		dma_wmb();
 	}
@@ -3992,7 +4118,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool freeing_radio
 	/* Only release NI uplink coherent DMA once PE0/PE1 are confirmed stopped. */
 	if (rx_dma_safe && tx_dma_safe) {
 		wfo_ni_release(pe);
-	} else if (pe->ni_active || pe->uplink_armed) {
+	} else if (pe->ni_active || pe->uplink_armed || pe->ni_reset_registered) {
+		wfo_ni_unregister_reset(pe);
 		dev_err(pe->host_dma_dev,
 			"wfo radio%u PE still active (rx=%d tx=%d); retaining NI uplink DMA to avoid live DMA UAF\n",
 			pe->slot, rx_stop_err, tx_stop_err);
