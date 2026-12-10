@@ -253,7 +253,7 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 + ((wd >> 28) & 7) * 16;
 	if ((wd & BIT(23)) && type != 1) offset += 4;
 	u32 written = info & 0x3fff, forwarded = 0, completed = mailbox[75];
-	u32 reports = 0, failures = 0;
+	u32 reports = 0, failures = 0, ps_done_event = 0;
 	u32 completion_start = mailbox[45], completion_write = completion_start;
 	u32 old = rtl_ax_rx_epoch_old(&mailbox[RTL_AX_PE_DFS_EPOCH + 1], consumer);
 	u8 *out = uncached(mailbox[72] + producer * RTL_AX_RPQ_BUFFER_BYTES);
@@ -306,6 +306,8 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 					volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_DONE + (report & 127) * 8);
 					record[0] = generation;
 					sync(); record[1]++;
+					mailbox[65]++;
+					ps_done_event = 1;
 				}
 				if (!forwarded) header_copy(out, (const u8 *)buffer, offset);
 				unaligned_word(out + offset + forwarded, (report & ~0x0fff0000U) | id << 16); forwarded += 4;
@@ -337,7 +339,7 @@ static void __attribute__((noinline)) pe_rpq(volatile u32 *mailbox, u8 *memory)
 	*(volatile u16 *)((u8 *)bar + 0x121c) = mailbox[70];
 	bar[0x10b4 / 4] = BIT(2);
 	/* A peer/key waiter needs its completion even while other peers keep TX busy. */
-	if (mailbox[78] && mailbox[75] != completed) rpq_event(mailbox);
+	if (ps_done_event || (mailbox[78] && mailbox[75] != completed)) rpq_event(mailbox);
 }
 
 /* NI owns coherent Ethernet BIDs. Build their final wire image directly;
@@ -728,7 +730,6 @@ static void __attribute__((section(".rxq"), noinline)) ni_recycle(volatile u32 *
 		if (macid) {
 			u32 tid = *(u32 *)(memory + RTL_AX_NI_TIDS + id * 4) & 7;
 			*(u32 *)(memory + NI_TID_PENDING + (macid * 8 + tid) * 4) -= returned;
-			ni_peer_event(mailbox, memory, macid);
 		}
 #endif
 		if (buffer) break;

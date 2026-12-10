@@ -34,9 +34,14 @@ static void __attribute__((noinline)) ni_peer_event(volatile u32 *mailbox, u8 *m
 	if (*(u32 *)(memory + 0xe800 + macid * 16))
 #pragma clang loop unroll(disable)
 		for (u32 tid = 0; tid < 8; tid++)
-			if (*(u32 *)(memory + NI_TID_PENDING + (macid * 8 + tid) * 4)) mask |= BIT(tid);
+			if (*(u32 *)(memory + NI_TID_QUEUED + (macid * 8 + tid) * 4)) mask |= BIT(tid);
 	u32 *old = (void *)(pe_cached(memory) + NI_TIM_MASK + macid * 4);
-	if (*old != mask) { *old = mask; pe_event(mailbox); }
+	if (*old != mask) {
+		*old = mask;
+		mailbox[65]++;
+		sync();
+		pe_event(mailbox);
+	}
 }
 
 /* Queue metadata uses the NI BID headroom, before HEADER_A.
@@ -284,10 +289,14 @@ static void __attribute__((section(".rxq"), noinline)) ni_ps_scan(volatile u32 *
 		if ((flags >> 16 & BIT(tid)) &&
 		    *(u32 *)(memory + NI_TID_QUEUED + (macid * 8 + tid) * 4)) return;
 	ps[2] = command;
-	volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_CANCEL + macid * 8);
-	record[0] = generation;
-	sync(); record[1]++;
-	pe_event(mailbox);
+	if (generation) {
+		volatile u32 *record = (void *)(memory + RTL_AX_NI_PS_CANCEL + macid * 8);
+		record[0] = generation;
+		sync(); record[1]++;
+		mailbox[65]++;
+		sync();
+		pe_event(mailbox);
+	}
 }
 
 static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *mailbox, u8 *memory, u32 *request)
@@ -342,7 +351,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 			if (!discard && command != *(volatile u32 *)(memory + RTL_AX_NI_PS_VERSION + macid * 4)) continue;
 			u32 quota = *(volatile u32 *)(memory + RTL_AX_TX_WMM_QUOTA);
 			u32 ac_index = macid * 4 + channels[tid];
-			u32 limited = !discard && quota &&
+			u32 limited = !discard && !asleep && quota &&
 				*(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + ac_index * 4) +
 				*(volatile u32 *)(memory + RTL_AX_TX_ARM_AC_PENDING + ac_index * 4) >= quota;
 			if (limited && mailbox[47]) continue;
@@ -374,6 +383,7 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 				if (caps & BIT(17)) request[3] |= BIT(20);
 				if (asleep) {
 					request[4] |= (*(u32 *)(memory + NI_PEER_QUEUED + macid * 4) > 1 || (grant_flags & 2) ? BIT(19) : 0) | (grant_flags & 1 ? BIT(20) : 0);
+					request[5] &= ~255U;
 					owners[id * 2 + 1] |= BIT(16);
 					*(u32 *)(memory + RTL_AX_NI_GENERATIONS + id * 4) = generation;
 					ps[2] = command; mailbox[39]++;
@@ -409,10 +419,6 @@ static u32 __attribute__((section(".rxq"), noinline)) ni_select(volatile u32 *ma
 				owners[id * 2 + 1] |= BIT(31);
 				mailbox[47] = id + 1;
 				(*(u32 *)(memory + RTL_AX_TX_WMM_QUOTA + 4))++;
-				if (asleep) {
-					volatile u32 *done = (void *)(memory + RTL_AX_NI_PS_DONE + macid * 8);
-					done[0] = generation; sync(); done[1]++; pe_event(mailbox);
-				}
 			} else if (!discard) {
 				(*(u32 *)(memory + RTL_AX_TX_NI_AC_PENDING + ac_index * 4))++;
 			}
