@@ -78,6 +78,8 @@ Select `Kernel modules → Wireless Drivers → kmod-rtl9617c-wfo` in `make menu
 
 > **Host Build Toolchain**: Building `rtl9617c-wfo-firmware` from source requires MIPS32-capable `clang`, `ld.lld`, `llvm-objcopy` (17/18/19 or unversioned), and `python3` (for `check_pe_isa.py` validation).
 
+> **WFO ABI & Incremental Build Note**: Full PS-Poll/U-APSD EOSP release requires the main tree's `<linux/rtl9617c-wfo.h>` and `mac80211`/`rtw89` patches at **ABI `0x00010001`** (`rtl9617c-immortalwrt >= 61d2cd9ea3` or `rtl9617c-openwrt >= 026d3285fc`); this kmod also remains build-compatible with older ABI `0x00010000` trees. After pulling an ABI header update into an existing build directory, refresh the staged kernel tree (`make target/linux/clean && make target/linux/compile`) before rebuilding `mac80211` or `rtl9617c-wfo`.
+
 ---
 
 ## 🔗 Related Repositories

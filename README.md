@@ -83,6 +83,8 @@ src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git
 
 > **宿主机编译依赖**：构建 `rtl9617c-wfo-firmware` 需要宿主机具备支持 MIPS32 目标的 `clang`、`ld.lld`、`llvm-objcopy`（17/18/19 或默认版本）及 `python3`（用于 `check_pe_isa.py` 指令集安全校验）。
 
+> **WFO ABI 与增量编译说明**：完整省电/EOSP 释放功能需要主仓库 `<linux/rtl9617c-wfo.h>` 与 `mac80211`/`rtw89` 同步至 **ABI `0x00010001`**（`rtl9617c-immortalwrt >= 61d2cd9ea3` 或 `rtl9617c-openwrt >= 026d3285fc`）；本模块亦向后兼容旧主仓库的 ABI `0x00010000`。若拉取更新后进行增量编译且 `target/linux/rtl9617c/files-6.18/include/linux/rtl9617c-wfo.h` 发生变更，请先执行 `make target/linux/clean && make target/linux/compile` 刷新 `build_dir` 中的内核头文件，再编译 `mac80211` / `rtl9617c-wfo`。
+
 ---
 
 ## 🔗 关联仓库

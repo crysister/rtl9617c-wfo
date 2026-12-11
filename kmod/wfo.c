@@ -34,6 +34,11 @@
 
 #include <linux/rtl9617c-qm-layout.h>
 #include <linux/rtl9617c-wfo.h>
+#if defined(RTL9617C_WFO_ABI_VERSION) && RTL9617C_WFO_ABI_VERSION >= 0x00010001U
+#define WFO_HAS_PS_EOSP_ABI 1
+#else
+#define WFO_HAS_PS_EOSP_ABI 0
+#endif
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
 #include <linux/rtl9617c-wifi.h>
 #endif
@@ -2090,13 +2095,17 @@ static void wfo_ps_work(struct work_struct *work)
 
 	for (macid = 1; macid < RTL9617C_WFO_MAX_MACIDS; macid++) {
 		u8 addr[ETH_ALEN] = {}, bssid[ETH_ALEN] = {};
-		bool asleep, do_eosp = false, send_null = false;
+		bool asleep;
+		u16 mask = 0;
+#if WFO_HAS_PS_EOSP_ABI
+		bool do_eosp = false, send_null = false;
 		u8 eosp_tid = 0;
 		u32 done_cnt, done_gen, cancel_cnt, cancel_gen;
-		u16 mask = 0;
+#endif
 
 		wfo_tx_activity(pe, macid);
 
+#if WFO_HAS_PS_EOSP_ABI
 		done_cnt = get_unaligned_le32(pe->tx.memory +
 					      RTL_AX_NI_PS_DONE +
 					      macid * 8 + 4);
@@ -2109,8 +2118,10 @@ static void wfo_ps_work(struct work_struct *work)
 		cancel_gen = get_unaligned_le32(pe->tx.memory +
 						RTL_AX_NI_PS_CANCEL +
 						macid * 8);
+#endif
 
 		spin_lock_irqsave(&pe->lock, flags);
+#if WFO_HAS_PS_EOSP_ABI
 		if (done_cnt != pe->ps_done_seen[macid]) {
 			pe->ps_done_seen[macid] = done_cnt;
 			if (pe->ps_grant_pending[macid] &&
@@ -2140,14 +2151,17 @@ static void wfo_ps_work(struct work_struct *work)
 			send_null = pe->ps_grant_uapsd[macid];
 			eosp_tid = pe->ps_grant_tid[macid];
 		}
+#endif
 		ether_addr_copy(addr, pe->peer_addr[macid]);
 		ether_addr_copy(bssid, pe->peer_bssid[macid]);
 		spin_unlock_irqrestore(&pe->lock, flags);
 
+#if WFO_HAS_PS_EOSP_ABI
 		if (do_eosp && !is_zero_ether_addr(addr) &&
 		    pe->host_ops->sta_eosp)
 			pe->host_ops->sta_eosp(pe->host_ctx, addr, bssid,
 					       send_null, eosp_tid);
+#endif
 
 		if (!READ_ONCE(pe->peer_authorized[macid]) &&
 		    !READ_ONCE(pe->route_tim[macid]))
@@ -3992,6 +4006,7 @@ static void wfo_sta_notify(void *wfo_ctx, u8 macid, bool asleep)
 		queue_work_on(wfo_work_cpu(), system_wq, &pe->ps_work);
 }
 
+#if WFO_HAS_PS_EOSP_ABI
 static bool wfo_has_buffered_frames(void *wfo_ctx, u8 macid, u16 tids)
 {
 	struct wfo_pe *pe = wfo_ctx;
@@ -4078,6 +4093,7 @@ static bool wfo_release_buffered_frames(void *wfo_ctx, u8 macid, u16 tids,
 	spin_unlock_irqrestore(&pe->lock, flags);
 	return true;
 }
+#endif
 
 static void wfo_vif_up(void *wfo_ctx, const struct rtl9617c_wfo_vif_info *vif)
 {
@@ -4912,8 +4928,10 @@ static const struct rtl9617c_wfo_backend_ops rtl9617c_wfo_ops = {
 	.vif_down = wfo_vif_down,
 	.conf_tx = wfo_conf_tx,
 	.status_show = wfo_status_show,
+#if WFO_HAS_PS_EOSP_ABI
 	.release_buffered_frames = wfo_release_buffered_frames,
 	.has_buffered_frames = wfo_has_buffered_frames,
+#endif
 };
 
 static int __init rtl9617c_wfo_init(void)
