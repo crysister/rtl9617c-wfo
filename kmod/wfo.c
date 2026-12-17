@@ -1729,7 +1729,9 @@ static void wfo_rx_deliver(struct wfo_pe *pe, unsigned int work)
 	dma_addr_t dma;
 	u8 *buffer;
 
-	wfo_uplink_sync(pe);
+	if (pe->uplink_armed && pe->rx.memory &&
+	    pe_rx_mb_read(pe, 384) != pe->uplink_forwarded_seen)
+		wfo_uplink_sync(pe);
 	item = get_unaligned_le32(pe->rx.memory + RTL_AX_RX_WORK_IDS + work * 4);
 	id = item & ~RTL_AX_RX_WORK_OLD;
 	if (id >= WFO_PE_RX_BUFFERS) {
@@ -1780,6 +1782,7 @@ static void wfo_rx_work_drain(struct wfo_pe *pe)
 {
 	u32 consumer = pe_rx_mb_read(pe, 380) & (WFO_PE_RX_ENTRIES - 1);
 	u32 budget = 64;
+	bool drained = false;
 
 	while (budget-- && consumer != (pe_rx_mb_read(pe, 376) & (WFO_PE_RX_ENTRIES - 1))) {
 		u32 work;
@@ -1792,7 +1795,10 @@ static void wfo_rx_work_drain(struct wfo_pe *pe)
 		consumer = (consumer + 1) & (WFO_PE_RX_ENTRIES - 1);
 		dma_wmb();
 		pe_rx_mb_write(pe, 380, consumer);
+		drained = true;
 	}
+	if (drained)
+		dma_mb();
 }
 
 static unsigned int wfo_tx_req_used(struct wfo_pe *pe, bool refresh)
@@ -4253,7 +4259,10 @@ static void wfo_sta_remove(void *wfo_ctx, u8 macid)
 		put_unaligned_le32(0, pe->uplink_states + 0x10000 + macid * 4);
 		put_unaligned_le32(0, pe->uplink_states + 0x10200 + macid * 4);
 		dma_wmb();
+		memset(pe->uplink_states + macid * 16 * 32, 0, 16 * 32);
+		dma_wmb();
 	}
+	memset(pe->uplink_seen[macid], 0, sizeof(pe->uplink_seen[macid]));
 	pe->peer_has_key[macid] = false;
 	pe->peer_keyidx[macid] = 0;
 	pe->uplink_trigger_tids[macid] = 0;

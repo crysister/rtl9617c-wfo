@@ -549,19 +549,35 @@ static void __attribute__((section(".rxq"), noinline)) pe_rxq_batch(volatile u32
 	rx_notify_done(mailbox);
 }
 
-/* rx_frame() never admits four-address data to NI. It can join the
- * ordered ARM queue without reading any peer state from the PE. */
-static inline u32 rx_arm_wds_data(const u8 *buffer, u32 wd)
+static u32 __attribute__((noinline, minsize)) rx_arm_can_batch(
+	volatile u32 *mailbox, const u8 *buffer, u32 wd)
 {
-	u32 info = *(const u32 *)buffer, written = info & 0x3fff;
-	u32 len = wd & 0x3fff;
-	u32 off = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
+	u32 type = (wd >> 24) & 15;
+	if (type) return 1;
+	u32 info = *(const u32 *)buffer;
+	u32 bytes = wd & 0x3fff, written = info & 0x3fff;
+	u32 offset = 4 + (wd & BIT(31) ? 32 : 16) + ((wd >> 14) & 3) * 2 +
 		((wd >> 28) & 7) * 16 + (wd & BIT(23) ? 4 : 0);
-
-	if ((wd & (15U << 24)) || (info & 0xc000) != 0xc000 ||
-	    written > RTL_AX_RXQ_BUFFER_BYTES || len < 30 || off + len > written)
-		return 0;
-	return (buffer[off] & 0x0c) == 0x08 && (buffer[off + 1] & 3) == 3;
+	if ((info & 0xc000) != 0xc000 || written > RTL_AX_RXQ_BUFFER_BYTES ||
+	    offset + bytes > written || bytes < 54) return 1;
+	u32 crypto = *(const u32 *)(buffer + 16);
+	if (!(crypto & BIT(2)) || (crypto & (BIT(1) | BIT(9) | BIT(10)))) return 1;
+	u32 fc = buffer[offset] | (u32)buffer[offset + 1] << 8;
+	u32 ds = fc & 0x0300;
+	if ((fc & 0x44ff) != 0x4088 || (ds != 0x0100 && ds != 0x0200)) return 1;
+	if (buffer[offset + 22] & 15) return 1;
+	if (!mailbox[88] || !mailbox[93] || !mailbox[187] || !mailbox[106]) return 1;
+	if ((wd & BIT(31)) && (*(const u32 *)(buffer + 24) & BIT(28))) {
+		u32 macid = buffer[26];
+		if (macid >= 128) return 1;
+		u8 *memory = uncached(mailbox[187]);
+		u8 *states = uncached(mailbox[106]);
+		if (!*(volatile u32 *)(memory + 0x11a00 + macid * 4)) return 1;
+		if (!(*(const u32 *)(states + RX_PEER_CONFIG + macid * 4) & BIT(31))) return 1;
+		u32 tid = buffer[offset + 24] & 15;
+		if (!(*(volatile u32 *)(states + (macid * 16 + tid) * 32) & BIT(31))) return 1;
+	}
+	return 0;
 }
 
 /* Decide whether a PPDU_STAT report can be skipped while NI uplink is active.
@@ -625,24 +641,21 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	/* Only receive-state handlers serialize subsequent WLAN data. Factory
 	 * paths separate reports; native PHY/DFS/C2H and ordinary control
 	 * handlers do not update receive PN/SN or PS. */
-	u32 software_only = 0, wait_for_arm = 0;
+	u32 software_only = 0, fe_disabled = 0, wait_for_arm = 0;
 	if (mailbox[RTL_AX_RX_ARM_BARRIER]) {
 		if (mailbox[94] == mailbox[95]) {
 			mailbox[RTL_AX_RX_ARM_BARRIER] = 0;
 		} else {
 			volatile u32 *ni = (void *)0xb0000000;
-			/* With FE disabled, the ARM ring preserves the order. Keep
-			 * the barrier set so re-enabling FE waits for its entire prefix. */
-			wait_for_arm = (ni[0x2300 / 4] & (BIT(31) | BIT(13))) ==
-				       (BIT(31) | BIT(13)) && (ni[0x38c4 / 4] & BIT(31));
+			fe_disabled = (ni[0x2300 / 4] & (BIT(31) | BIT(13))) != (BIT(31) | BIT(13)) ||
+				!(ni[0x38c4 / 4] & BIT(31));
 			software_only = 1;
+			wait_for_arm = !fe_disabled;
 		}
 	}
 	u32 read = mailbox[RTL_AX_RX_WORK_PROCESS];
 	if (read == mailbox[RTL_AX_RX_WORK_WRITE]) return 0;
-	/* Capture publishes the payload ID before the write cursor. */
 	sync();
-	/* Lookahead may forward a frame or finish discarding an old retry. */
 	u32 completed = *(u32 *)(memory + RX_STATUS + read * 4);
 	if ((completed & RX_NI_PENDING) || completed == RX_ARM_DONE) {
 		if (wait_for_arm) return 0;
@@ -652,8 +665,8 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 	u32 buffer_dma = addresses[id];
 	u8 *buffer = uncached(buffer_dma);
 	u32 wd = *(u32 *)(buffer + 4), type = (wd >> 24) & 15;
-	if (wait_for_arm && !rx_arm_wds_data(buffer, wd)) return 0;
-	u32 physts_skip = type == 1 && !software_only && mailbox[88] && mailbox[93] ?
+	if (wait_for_arm && !rx_arm_can_batch(mailbox, buffer, wd)) return 0;
+	u32 physts_skip = type == 1 && !fe_disabled && mailbox[88] && mailbox[93] ?
 		rx_physts_skip(mailbox, memory, buffer, wd) : 0;
 	u32 reorder = 0, owner = ((item & RTL_AX_RX_WORK_OLD) && type == 8) || physts_skip ?
 		RX_ARM_DONE : (software_only || type) ? 0 : rx_uplink(mailbox, buffer, buffer_dma, &reorder, batch);
@@ -672,6 +685,7 @@ static u32 __attribute__((section(".rxq"), noinline, minsize)) pe_rx_work(
 		sync();
 		mailbox[94] = (producer + 1) & 255;
 		if (stateful) mailbox[RTL_AX_RX_ARM_BARRIER] = 1;
+		sync();
 		if (producer == mailbox[95]) pe_event(mailbox);
 	}
 	if (*(u32 *)(memory + RTL_AX_RX_MGMT_PPDU) || (!owner && !type && (wd & BIT(31))))
