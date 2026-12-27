@@ -82,6 +82,10 @@ static bool reboot_on_fail;
 module_param(reboot_on_fail, bool, 0644);
 MODULE_PARM_DESC(reboot_on_fail, "Trigger orderly reboot after PE recovery exhausts retries");
 
+static bool pmf_hw_pn = true;
+module_param(pmf_hw_pn, bool, 0644);
+MODULE_PARM_DESC(pmf_hw_pn, "Use hardware CAM auto-increment PN for PMF protected unicast management frames");
+
 #define WFO_WDT_POLL_MS			1000U
 #define WFO_A4_IDLE_EXPIRE_SEC		300UL
 
@@ -5279,7 +5283,9 @@ static int wfo_tx_request(void *wfo_ctx, struct sk_buff *skb,
 		key = ((u32)tinfo->sec_cam_idx << 16) |
 		      ((u32)tinfo->sec_keyid << 24) |
 		      ((u32)(tinfo->sec_type & 0xf) << 26);
-		if (tinfo->sec_pairwise_ccmp && data_frame && !mcast) {
+		if (tinfo->sec_pairwise_ccmp && !mcast &&
+		    (data_frame || (pmf_hw_pn &&
+				    ieee80211_is_mgmt(header->frame_control)))) {
 			request_flags |= BIT(16);
 		} else {
 			u64 pn = (u64)tinfo->sec_seq[0] |
