@@ -570,6 +570,7 @@ struct wfo_pe {
 	struct device *ni_dev;
 	struct wfo_pe_ni_info ni_info;
 	bool ni_active;
+	bool ni_retained;
 	bool ni_reset_registered;
 	bool uplink_armed;
 	bool dma_resetting;
@@ -1539,7 +1540,8 @@ static bool wfo_dma_in_kseg1(dma_addr_t dma, size_t len)
 {
 	u64 end = (u64)dma + len;
 
-	return end >= (u64)dma && end <= 0x20000000ULL;
+	return end >= (u64)dma && end <= 0x20000000ULL &&
+	       !pe_probe_dma_overlaps_atu(dma, end);
 }
 
 static void wfo_peer_netdev_set(struct wfo_pe *pe, unsigned int macid,
@@ -2654,7 +2656,7 @@ static void wfo_ni_release(struct wfo_pe *pe, bool tx_cache_flushed)
 {
 #if IS_ENABLED(CONFIG_RTL9617C_WIFI)
 	wfo_ni_unregister_reset(pe);
-	if (!pe->ni_active)
+	if (!pe->ni_active && !pe->ni_retained)
 		return;
 	if (pe->tx.memory) {
 		pe_tx_mb_write(pe, 96, 0);
@@ -2672,6 +2674,7 @@ static void wfo_ni_release(struct wfo_pe *pe, bool tx_cache_flushed)
 	wfo_ni_reclaim_buffers(pe, tx_cache_flushed);
 #endif
 	pe->ni_active = false;
+	pe->ni_retained = false;
 	pe->uplink_armed = false;
 	pe->uplink_default_wifi_id = 0;
 #endif
@@ -7556,6 +7559,8 @@ static void wfo_cleanup(struct wfo_pe *pe, bool restore_host, bool wake_queues,
 		dev_err(pe->host_dma_dev,
 			"wfo radio%u PE still active (rx=%d tx=%d); retaining NI uplink DMA to avoid live DMA UAF\n",
 			pe->slot, rx_stop_err, tx_stop_err);
+		if (pe->ni_active)
+			pe->ni_retained = true;
 		pe->ni_active = false;
 		pe->uplink_armed = false;
 		pe->uplink_default_wifi_id = 0;
@@ -8147,8 +8152,13 @@ static void wfo_free_radio(void *wfo_ctx)
 		pe->a4_sync_stopped = true;
 		spin_unlock_irqrestore(&pe->lock, flags);
 		wfo_mc_unregister(pe);
-		pe_probe_quiesce_for_free(&pe->rx);
-		pe_probe_quiesce_for_free(&pe->tx);
+		{
+			bool rx_stopped = pe_probe_quiesce_for_free(&pe->rx);
+			bool tx_stopped = pe_probe_quiesce_for_free(&pe->tx);
+
+			if (pe->ni_retained && rx_stopped && tx_stopped)
+				wfo_ni_release(pe, false);
+		}
 		wfo_rx_ingress_restore(pe);
 	}
 	cancel_work_sync(&pe->a4_sync_work);

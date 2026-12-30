@@ -71,6 +71,7 @@ struct pe_probe {
 	unsigned int slot, core;
 };
 
+bool pe_probe_dma_overlaps_atu(u64 start, u64 end);
 int pe_probe_alloc(struct pe_probe *pe, unsigned int slot, unsigned int core);
 int pe_probe_set_bar(struct pe_probe *pe, u32 bar2_phys);
 int pe_probe_prepare(struct pe_probe *pe);

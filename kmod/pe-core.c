@@ -453,7 +453,7 @@ static void pe_probe_core_free(struct pe_probe *pe)
 		iounmap(pe->reset);
 }
 
-static bool pe_probe_dma_overlaps_atu(u64 start, u64 end)
+bool pe_probe_dma_overlaps_atu(u64 start, u64 end)
 {
 	static const struct {
 		u64 base;
